@@ -49,7 +49,8 @@ static void wildcard_fields(Table *table, std::vector<Field> &field_metas)
   }
 }
 
-RC SelectStmt::create(Db *db, const Selects &select_sql, Stmt *&stmt)
+RC SelectStmt::create(Db *db, const Selects &select_sql, Stmt *&stmt,
+    const std::unordered_map<std::string, Table *> *outer_tables)
 {
   if (nullptr == db) {
     LOG_WARN("invalid argument. db is null");
@@ -81,6 +82,15 @@ RC SelectStmt::create(Db *db, const Selects &select_sql, Stmt *&stmt)
     default_table = tables[0];
   }
 
+  // 字段解析用到的表集合：外层查询的表优先，子查询自己的表补在后面的空位上
+  std::unordered_map<std::string, Table *> lookup_map = table_map;
+  if (outer_tables != nullptr) {
+    for (const auto &entry : *outer_tables) {
+      lookup_map.insert(entry);
+    }
+  }
+  std::unordered_map<std::string, Table *> *resolve_tables = &lookup_map;
+
   // collect select items (plain fields and aggregate functions)
   std::vector<SelectStmt::SelectItem> select_items;
   std::vector<Field> query_fields;
@@ -88,7 +98,7 @@ RC SelectStmt::create(Db *db, const Selects &select_sql, Stmt *&stmt)
 
   auto resolve_field = [&](const RelAttr &relation_attr, Table *&table, const FieldMeta *&field_meta) -> RC {
     if (!common::is_blank(relation_attr.relation_name)) {
-      auto iter = table_map.find(relation_attr.relation_name);
+      auto iter = resolve_tables->find(relation_attr.relation_name);
       if (iter == table_map.end()) {
         LOG_WARN("no such table in from list: %s", relation_attr.relation_name);
         return RC::SCHEMA_FIELD_MISSING;
@@ -118,7 +128,7 @@ RC SelectStmt::create(Db *db, const Selects &select_sql, Stmt *&stmt)
     // 表达式列：select id, 3*col1/(col2+2) ... 表头用表达式原文
     if (relation_attr.expr != nullptr) {
       Expression *expr = nullptr;
-      RC rc = build_expression(db, default_table, &table_map, relation_attr.expr, expr);
+      RC rc = build_expression(db, default_table, resolve_tables, relation_attr.expr, expr);
       if (rc != RC::SUCCESS) {
         LOG_WARN("failed to build projection expression");
         return rc;
@@ -243,7 +253,7 @@ RC SelectStmt::create(Db *db, const Selects &select_sql, Stmt *&stmt)
 
   // create filter statement in `where` statement
   FilterStmt *filter_stmt = nullptr;
-  RC rc = FilterStmt::create(db, default_table, &table_map,
+  RC rc = FilterStmt::create(db, default_table, resolve_tables,
            select_sql.conditions, select_sql.condition_num, filter_stmt);
   if (rc != RC::SUCCESS) {
     LOG_WARN("cannot construct filter stmt");

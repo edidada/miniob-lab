@@ -42,7 +42,8 @@ typedef enum
   EXPR_ATTR_NODE,
   EXPR_UNARY_NODE,   // 一元负号
   EXPR_BINARY_NODE,  // + - * /
-  EXPR_PAREN_NODE    // 显式括号，仅用于还原表头文本
+  EXPR_PAREN_NODE,   // 显式括号，仅用于还原表头文本
+  EXPR_SUBQUERY_NODE // 子查询，subquery 指向一条 select 的语法树
 } ExprNodeType;
 
 typedef enum
@@ -71,6 +72,8 @@ typedef enum {
   GREAT_THAN,   //">"     5
   IS_NULL,      //"is null"
   IS_NOT_NULL,  //"is not null"
+  IN_OP,        //"in (子查询)"
+  NOT_IN_OP,    //"not in (子查询)"
   NO_OP
 } CompOp;
 
@@ -99,6 +102,7 @@ struct _ExpressionNode {
   char *attribute_name;         // EXPR_ATTR_NODE 的字段名
   ExpressionNode *left;         // EXPR_UNARY_NODE 的操作数 / binary 左操作数
   ExpressionNode *right;        // binary 右操作数
+  void *subquery;               // EXPR_SUBQUERY_NODE 对应的 Selects 语法树
 };
 
 typedef struct _Condition {

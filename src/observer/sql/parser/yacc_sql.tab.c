@@ -273,6 +273,251 @@ static ExpressionNode *expr_node_paren(ExpressionNode *operand)
 	return node;
 }
 
+// ---- 子查询支持 ----
+// 词法器/语法器里没有把 select 当成表达式的能力，所以这里在真正进词法分析之前
+// 先把 SQL 文本里的 "(select ...)" 摘出来单独解析，替换成 _sqN_ 这样的占位符，
+// 占位符在 expr 规则里会被还原成 EXPR_SUBQUERY_NODE。
+extern void scan_string(const char *str, yyscan_t scanner);
+
+#define MAX_SUB_QUERY 20
+
+typedef struct {
+	char *text;        // 子查询原文（不含外层括号）
+	Selects *selects;  // 解析出来的语法树
+} SubQueryEntry;
+
+typedef struct {
+	int count;
+	int error;
+	SubQueryEntry entries[MAX_SUB_QUERY];
+} SubQueryPool;
+
+static SubQueryPool *CUR_SUB_POOL = NULL;
+
+static ExpressionNode *expr_node_subquery(void *selects)
+{
+	ExpressionNode *node = expr_node_new(EXPR_SUBQUERY_NODE);
+	if (node == NULL) {
+		return NULL;
+	}
+	node->subquery = selects;
+	return node;
+}
+
+static int is_keyword_at(const char *s, size_t i, const char *word)
+{
+	size_t len = strlen(word);
+	if (strncasecmp(s + i, word, len) != 0) {
+		return 0;
+	}
+	char c = s[i + len];
+	return (c == ' ' || c == '\t' || c == '\n' || c == '\r');
+}
+
+static int sub_query_start(const char *s, size_t i)
+{
+	// s[i] 必须是 '('，其后跳过空白应当是 select
+	if (s[i] != '(') {
+		return 0;
+	}
+	size_t k = i + 1;
+	while (s[k] == ' ' || s[k] == '\t' || s[k] == '\n' || s[k] == '\r') {
+		k++;
+	}
+	return is_keyword_at(s, k, "select");
+}
+
+static int match_paren(const char *s, size_t open, size_t *close)
+{
+	int depth = 0;
+	int in_quote = 0;
+	for (size_t i = open; s[i] != '\0'; i++) {
+		char c = s[i];
+		if (c == '\'') {
+			in_quote = !in_quote;
+			continue;
+		}
+		if (in_quote) {
+			continue;
+		}
+		if (c == '(') {
+			depth++;
+		} else if (c == ')') {
+			depth--;
+			if (depth == 0) {
+				*close = i;
+				return 1;
+			}
+		}
+	}
+	return 0;
+}
+
+// 找最内层的 "(select ...)"，这样它的原文里不会再有占位符之外的东西
+static int find_innermost_sub_query(const char *s, size_t *open, size_t *close)
+{
+	for (size_t i = 0; s[i] != '\0'; i++) {
+		if (s[i] == '\'') {
+			i++;
+			while (s[i] != '\0' && s[i] != '\'') {
+				i++;
+			}
+			continue;
+		}
+		if (!sub_query_start(s, i)) {
+			continue;
+		}
+		size_t right = 0;
+		if (!match_paren(s, i, &right)) {
+			continue;
+		}
+		size_t nest = 0;
+		int has_nest = 0;
+		for (size_t k = i + 1; k < right; k++) {
+			if (s[k] == '\'') {
+				k++;
+				while (s[k] != '\0' && s[k] != '\'') {
+					k++;
+				}
+				continue;
+			}
+			if (sub_query_start(s, k)) {
+				nest = k;
+				has_nest = 1;
+				break;
+			}
+		}
+		if (!has_nest) {
+			*open = i;
+			*close = right;
+			return 1;
+		}
+		i = nest - 1;
+	}
+	return 0;
+}
+
+static char *replace_sub_query(const char *s, size_t open, size_t close, const char *placeholder)
+{
+	size_t len = strlen(s);
+	size_t rl = strlen(placeholder);
+	char *out = (char *)malloc(len - (close - open + 1) + rl + 3);
+	if (out == NULL) {
+		return NULL;
+	}
+	size_t j = 0;
+	for (size_t i = 0; i < open; i++) {
+		out[j++] = s[i];
+	}
+	out[j++] = '(';
+	for (size_t i = 0; i < rl; i++) {
+		out[j++] = placeholder[i];
+	}
+	out[j++] = ')';
+	for (size_t i = close + 1; i < len; i++) {
+		out[j++] = s[i];
+	}
+	out[j] = '\0';
+	return out;
+}
+
+static Selects *sub_query_by_name(const char *name)
+{
+	if (CUR_SUB_POOL == NULL || name == NULL) {
+		return NULL;
+	}
+	if (strncasecmp(name, "_sq", 3) != 0) {
+		return NULL;
+	}
+	int index = atoi(name + 3);
+	if (index < 0 || index >= CUR_SUB_POOL->count) {
+		return NULL;
+	}
+	return CUR_SUB_POOL->entries[index].selects;
+}
+
+static int parse_sub_query_text(const char *text, Query *query)
+{
+	ParserContext context;
+	memset(&context, 0, sizeof(context));
+	context.ssql = query;
+
+	yyscan_t scanner;
+	yylex_init_extra(&context, &scanner);
+	if (scanner == NULL) {
+		return -1;
+	}
+	scan_string(text, scanner);
+	int result = yyparse(scanner);
+	yylex_destroy(scanner);
+	return result;
+}
+
+static char *extract_sub_queries(const char *sql)
+{
+	char *work = strdup(sql);
+	if (work == NULL) {
+		return NULL;
+	}
+
+	while (1) {
+		size_t open = 0, close = 0;
+		if (!find_innermost_sub_query(work, &open, &close)) {
+			return work;
+		}
+		size_t text_len = close - open - 1;
+		char *text = (char *)malloc(text_len + 2);
+		if (text == NULL) {
+			free(work);
+			return NULL;
+		}
+		memcpy(text, work + open + 1, text_len);
+		text[text_len] = ';';
+		text[text_len + 1] = '\0';
+
+		if (CUR_SUB_POOL->count >= MAX_SUB_QUERY) {
+			printf("too many sub queries\n");
+			free(text);
+			return work;
+		}
+
+		int index = CUR_SUB_POOL->count;
+		Query *sub_query = (Query *)malloc(sizeof(Query));
+		if (sub_query == NULL) {
+			free(text);
+			return work;
+		}
+		query_init(sub_query);
+		parse_sub_query_text(text, sub_query);
+		if (sub_query->flag != SCF_SELECT) {
+			CUR_SUB_POOL->error = 1;
+			free(text);
+			query_destroy(sub_query);
+			return work;
+		}
+
+		Selects *selects = (Selects *)malloc(sizeof(Selects));
+		if (selects == NULL) {
+			free(text);
+			query_destroy(sub_query);
+			return work;
+		}
+		*selects = sub_query->sstr.selection;
+		CUR_SUB_POOL->entries[index].text = text;
+		CUR_SUB_POOL->entries[index].selects = selects;
+		CUR_SUB_POOL->count = index + 1;
+
+		char placeholder[32];
+		snprintf(placeholder, sizeof(placeholder), "_sq%d_", index);
+		char *next = replace_sub_query(work, open, close, placeholder);
+		free(work);
+		if (next == NULL) {
+			return NULL;
+		}
+		work = next;
+	}
+}
+
 void yyerror(yyscan_t scanner, const char *str)
 {
   ParserContext *context = (ParserContext *)(yyget_extra(scanner));
@@ -294,7 +539,7 @@ ParserContext *get_context(yyscan_t scanner)
 #define CONTEXT get_context(scanner)
 
 
-#line 298 "yacc_sql.tab.c"
+#line 543 "yacc_sql.tab.c"
 
 # ifndef YY_CAST
 #  ifdef __cplusplus
@@ -754,16 +999,16 @@ union yyalloc
 /* YYFINAL -- State number of the termination state.  */
 #define YYFINAL  2
 /* YYLAST -- Last index in YYTABLE.  */
-#define YYLAST   228
+#define YYLAST   234
 
 /* YYNTOKENS -- Number of terminals.  */
 #define YYNTOKENS  55
 /* YYNNTS -- Number of nonterminals.  */
 #define YYNNTS  50
 /* YYNRULES -- Number of rules.  */
-#define YYNRULES  121
+#define YYNRULES  123
 /* YYNSTATES -- Number of states.  */
-#define YYNSTATES  239
+#define YYNSTATES  245
 
 /* YYMAXUTOK -- Last valid token kind.  */
 #define YYMAXUTOK   306
@@ -817,19 +1062,19 @@ static const yytype_int8 yytranslate[] =
 /* YYRLINE[YYN] -- Source line where rule number YYN was defined.  */
 static const yytype_int16 yyrline[] =
 {
-       0,   310,   310,   312,   316,   317,   318,   319,   320,   321,
-     322,   323,   324,   325,   326,   327,   328,   329,   330,   331,
-     332,   336,   341,   346,   352,   358,   364,   370,   376,   382,
-     389,   401,   420,   424,   436,   443,   452,   454,   458,   470,
-     485,   486,   495,   508,   511,   512,   513,   514,   529,   538,
-     550,   551,   555,   555,   561,   563,   568,   571,   574,   583,
-     584,   596,   610,   615,   625,   630,   633,   636,   639,   642,
-     645,   651,   661,   671,   687,   689,   693,   694,   698,   704,
-     713,   715,   719,   720,   724,   730,   736,   743,   757,   764,
-     782,   783,   787,   790,   792,   796,   801,   811,   819,   827,
-     835,   843,   852,   883,   884,   888,   891,   894,   898,   900,
-     904,   906,   911,   920,   938,   958,   959,   960,   961,   962,
-     963,   967
+       0,   555,   555,   557,   561,   562,   563,   564,   565,   566,
+     567,   568,   569,   570,   571,   572,   573,   574,   575,   576,
+     577,   581,   586,   591,   597,   603,   609,   615,   621,   627,
+     634,   646,   665,   669,   681,   688,   697,   699,   703,   715,
+     730,   731,   740,   753,   756,   757,   758,   759,   774,   783,
+     795,   796,   800,   800,   806,   808,   813,   816,   819,   828,
+     829,   841,   855,   860,   873,   878,   881,   884,   887,   890,
+     893,   899,   909,   919,   935,   937,   941,   942,   946,   952,
+     961,   963,   967,   968,   972,   978,   984,   991,  1005,  1012,
+    1030,  1031,  1035,  1038,  1040,  1044,  1049,  1059,  1067,  1075,
+    1083,  1091,  1100,  1131,  1132,  1136,  1139,  1142,  1146,  1148,
+    1152,  1154,  1159,  1168,  1186,  1202,  1219,  1239,  1240,  1241,
+    1242,  1243,  1244,  1248
 };
 #endif
 
@@ -871,7 +1116,7 @@ yysymbol_name (yysymbol_kind_t yysymbol)
 }
 #endif
 
-#define YYPACT_NINF (-185)
+#define YYPACT_NINF (-186)
 
 #define yypact_value_is_default(Yyn) \
   ((Yyn) == YYPACT_NINF)
@@ -885,30 +1130,31 @@ yysymbol_name (yysymbol_kind_t yysymbol)
    STATE-NUM.  */
 static const yytype_int16 yypact[] =
 {
-    -185,    79,  -185,    -1,    11,     2,   -32,    19,    26,     7,
-       8,    -3,    65,    84,    93,    94,    98,    77,  -185,  -185,
-    -185,  -185,  -185,  -185,  -185,  -185,  -185,  -185,  -185,  -185,
-    -185,  -185,  -185,  -185,  -185,  -185,    73,    81,   115,    85,
-      89,    12,  -185,  -185,    51,  -185,  -185,    12,  -185,    10,
-     106,   119,   135,   136,  -185,    95,    96,   107,  -185,  -185,
-    -185,  -185,  -185,   108,   127,   110,   100,   144,   145,   122,
-      24,    -9,   104,  -185,    12,    12,    12,    12,   105,     2,
-    -185,  -185,  -185,   123,   124,   111,   113,   114,   117,   125,
-    -185,  -185,  -185,  -185,    68,     4,  -185,  -185,   -38,   -38,
-    -185,  -185,    -8,   118,   119,   137,    12,   153,   120,   134,
-    -185,   147,     9,   150,   121,  -185,   126,   128,  -185,   126,
-     105,   132,   129,  -185,  -185,   166,   152,    69,   139,  -185,
-      80,   167,   114,   159,  -185,  -185,  -185,  -185,    -7,   131,
-     162,  -185,    63,   163,    99,   118,   133,   154,   -22,    80,
-    -185,   137,  -185,  -185,  -185,  -185,  -185,  -185,   138,    12,
-      12,  -185,  -185,    58,  -185,   124,   140,   147,   178,   141,
-     142,  -185,  -185,   112,   131,  -185,   143,  -185,  -185,   155,
-     169,  -185,   146,   187,    12,   157,   175,  -185,   148,    10,
-     139,  -185,   192,   193,  -185,  -185,  -185,   180,  -185,   195,
-     156,   116,  -185,   158,   133,     3,   181,  -185,  -185,   139,
-      12,    80,   183,  -185,  -185,  -185,  -185,   160,  -185,  -185,
-     198,  -185,  -185,  -185,   161,  -185,   146,  -185,   139,   175,
-    -185,  -185,  -185,     6,  -185,  -185,  -185,  -185,  -185
+    -186,    91,  -186,    -1,    16,     5,   -27,    25,    30,     7,
+       8,    18,    59,    65,    75,    96,   104,    72,  -186,  -186,
+    -186,  -186,  -186,  -186,  -186,  -186,  -186,  -186,  -186,  -186,
+    -186,  -186,  -186,  -186,  -186,  -186,    79,    85,   110,    89,
+     103,    15,  -186,  -186,     0,  -186,  -186,    15,  -186,    90,
+     120,   133,   149,   150,  -186,   109,   112,   123,  -186,  -186,
+    -186,  -186,  -186,   122,   141,   126,   115,   159,   160,   137,
+      24,    -6,   119,  -186,    15,    15,    15,    15,   121,     5,
+    -186,  -186,  -186,   139,   135,   124,   125,   129,   131,   138,
+    -186,  -186,  -186,  -186,    62,    80,  -186,  -186,    60,    60,
+    -186,  -186,    -8,   132,   133,   153,    15,   168,   136,   148,
+    -186,   161,    -9,   164,   140,  -186,   142,   143,  -186,   142,
+     121,   145,   144,  -186,  -186,   179,   166,    81,   155,  -186,
+      92,   185,   129,   175,  -186,  -186,  -186,  -186,    -7,   147,
+     169,  -186,    97,   177,   111,   132,   151,   167,   -16,    92,
+    -186,   153,  -186,  -186,  -186,  -186,  -186,  -186,     1,    15,
+      15,  -186,  -186,    37,  -186,   135,   152,   161,   192,   156,
+     157,  -186,  -186,   128,   147,  -186,   158,  -186,  -186,   172,
+     183,  -186,   162,   199,    15,   171,   188,  -186,    15,    10,
+      90,   155,  -186,   204,   206,  -186,  -186,  -186,   194,  -186,
+     209,   170,   130,  -186,   173,   151,     2,   195,  -186,  -186,
+     155,    15,    92,   197,    35,    15,  -186,  -186,  -186,  -186,
+     174,  -186,  -186,   212,  -186,  -186,  -186,   176,  -186,   162,
+    -186,   155,   188,  -186,  -186,    41,  -186,  -186,    -2,  -186,
+    -186,  -186,  -186,  -186,  -186
 };
 
 /* YYDEFACT[STATE-NUM] -- Default reduction number in state STATE-NUM.
@@ -931,34 +1177,35 @@ static const yytype_int8 yydefact[] =
        0,    74,     0,    94,    52,     0,    50,     0,   110,    71,
        0,     0,     0,     0,    44,    45,    46,    47,    40,     0,
        0,    90,     0,     0,     0,   104,     0,    80,     0,     0,
-      49,     0,   115,   116,   117,   118,   119,   120,     0,     0,
+      49,     0,   117,   118,   119,   120,   121,   122,     0,     0,
        0,   109,    61,     0,    59,   108,     0,    36,     0,     0,
       41,    39,    32,     0,     0,    99,     0,   102,   100,    78,
-      75,    76,     0,     0,     0,     0,    54,    51,   113,   112,
-     110,    60,     0,     0,    37,    35,    43,     0,    42,     0,
-       0,     0,    91,     0,     0,    84,    81,    82,    73,   110,
-       0,     0,     0,   114,   111,    72,   121,    40,    30,    33,
-       0,    79,    77,    85,     0,    87,     0,   106,   110,    54,
-      53,    38,    31,    88,    83,   107,    55,    86,    89
+      75,    76,     0,     0,     0,     0,    54,    51,     0,   113,
+     112,   110,    60,     0,     0,    37,    35,    43,     0,    42,
+       0,     0,     0,    91,     0,     0,    84,    81,    82,    73,
+     110,     0,     0,     0,     0,     0,   116,   111,    72,   123,
+      40,    30,    33,     0,    79,    77,    85,     0,    87,     0,
+     106,   110,    54,    53,   114,     0,    38,    31,    88,    83,
+     107,    55,   115,    86,    89
 };
 
 /* YYPGOTO[NTERM-NUM].  */
 static const yytype_int16 yypgoto[] =
 {
-    -185,  -185,  -185,  -185,  -185,  -185,  -185,  -185,  -185,  -185,
-    -185,  -185,  -185,    29,  -185,  -185,    38,    76,    -6,  -185,
-    -185,  -185,  -185,    59,  -185,  -185,   -20,  -129,  -145,    -5,
-    -185,  -185,  -185,  -185,  -185,    13,  -185,  -185,   -14,    97,
-    -185,   109,   149,  -185,   101,  -100,  -184,  -157,  -185,  -185
+    -186,  -186,  -186,  -186,  -186,  -186,  -186,  -186,  -186,  -186,
+    -186,  -186,  -186,    43,  -186,  -186,    51,    93,     3,  -186,
+    -186,  -186,  -186,    70,  -186,  -186,    -4,  -129,  -147,    -5,
+    -186,  -186,  -186,  -186,  -186,    19,  -186,  -186,    -3,   108,
+    -186,   127,   154,  -186,   114,   -99,  -185,  -156,  -186,  -186
 };
 
 /* YYDEFGOTO[NTERM-NUM].  */
 static const yytype_uint8 yydefgoto[] =
 {
        0,     1,    18,    19,    20,    21,    22,    23,    24,    25,
-      26,    27,    28,   173,    29,    30,   133,   111,   171,   197,
-     138,   112,    31,   125,   126,   149,   212,    48,   165,   127,
-      32,    33,    34,   147,   180,   181,   183,   206,   207,   142,
+      26,    27,    28,   173,    29,    30,   133,   111,   171,   198,
+     138,   112,    31,   125,   126,   149,   213,    48,   165,   127,
+      32,    33,    34,   147,   180,   181,   183,   207,   208,   142,
       50,    80,    51,   102,   103,   107,   161,   128,   159,    35
 };
 
@@ -967,56 +1214,58 @@ static const yytype_uint8 yydefgoto[] =
    number is the opposite.  If YYTABLE_NINF, syntax error.  */
 static const yytype_uint8 yytable[] =
 {
-      49,   164,   121,   190,   186,    36,   214,    37,    93,   169,
-     120,    74,   184,   223,    52,    77,   237,    39,    41,    40,
-     164,   118,   119,   106,   185,   227,    53,   209,    41,    54,
-     224,   134,   135,   136,   191,    55,    70,    94,    56,   170,
-      95,    92,    73,    57,   235,    38,    42,    43,    44,   225,
-      45,    46,   238,   228,    47,   137,    42,    43,    69,    74,
-      45,    75,    76,    77,    47,   192,   229,    71,    58,    97,
-      98,    99,   100,    74,    49,    75,    76,    77,    72,     2,
-     175,   176,   164,     3,     4,   115,   116,    59,     5,     6,
-       7,     8,     9,    10,    11,   117,    60,    61,    12,    13,
-      14,    62,    42,    43,    15,    16,    45,   152,   153,   154,
-     155,   156,   157,    63,    17,   158,   178,   176,    74,    64,
-      75,    76,    77,    66,    42,    43,   162,    65,    45,   199,
-     200,    67,   163,   220,   200,    68,    78,    79,    81,    82,
-      85,    83,    84,    87,    88,    86,    89,    90,    91,    72,
-      96,   101,   105,   124,   189,   106,   129,   108,   130,   114,
-     110,   109,   131,   113,   122,   132,   139,   140,   146,   150,
-     151,   160,   141,   166,   143,   148,   168,   172,   174,   179,
-     177,   195,   203,   182,   188,   196,   193,   204,   198,   202,
-     208,   210,   205,   211,   213,   215,   216,   217,   218,   226,
-     230,   232,   219,   201,   221,   194,   170,   233,   167,   236,
-     187,   231,   234,   123,     0,     0,   144,   222,     0,     0,
-       0,   145,     0,     0,     0,     0,     0,     0,   104
+      49,   164,   186,   121,   191,    36,   217,    37,   243,   169,
+     120,    93,   226,   134,   135,   136,    71,   188,   184,    52,
+     164,    41,    39,   106,    40,   230,   215,    72,   210,   227,
+     185,    41,    53,    54,   192,    55,    70,   137,    56,   170,
+      94,    92,    73,    95,   244,    38,   240,   189,   228,    42,
+      43,    44,   234,    45,    46,   231,   216,    47,   242,    42,
+      43,    69,    58,    45,    57,   232,   193,    47,    59,    97,
+      98,    99,   100,    74,    49,    75,    76,    77,    60,   115,
+     116,    42,    43,   164,    74,    45,    75,    76,    77,   117,
+      74,     2,    75,    76,    77,     3,     4,   118,   119,    61,
+       5,     6,     7,     8,     9,    10,    11,    62,    63,    74,
+      12,    13,    14,    77,   175,   176,    15,    16,    66,   152,
+     153,   154,   155,   156,   157,    64,    17,   158,   178,   176,
+      74,    65,    75,    76,    77,    67,    42,    43,   162,    74,
+      45,    75,    76,    77,   163,   200,   201,   223,   201,    68,
+      78,    79,    81,    82,   190,    83,    85,    87,    84,    86,
+      88,    89,    90,    91,    72,    96,   106,   101,   105,   124,
+     108,   129,   114,   109,   130,   110,   131,   113,   122,   132,
+     139,   146,   150,   214,   151,   174,   140,   160,   141,   143,
+     148,   166,   168,   172,   177,   196,   182,   179,   194,   204,
+     197,   205,   209,   199,   203,   211,   212,   218,   206,   219,
+     235,   220,   221,   229,   233,   237,   222,   202,   195,   224,
+     170,   187,   238,   236,   225,   167,   239,   144,   241,     0,
+       0,   123,     0,   104,   145
 };
 
 static const yytype_int16 yycheck[] =
 {
-       5,   130,   102,   160,   149,     6,   190,     8,    17,    16,
-      18,    49,    34,    10,    46,    53,    10,     6,    16,     8,
-     149,    17,    18,    31,    46,   209,     7,   184,    16,     3,
-      27,    22,    23,    24,   163,    28,    41,    46,    30,    46,
-      49,    17,    47,    46,   228,    46,    44,    45,    46,    46,
-      48,    49,    46,   210,    52,    46,    44,    45,    46,    49,
-      48,    51,    52,    53,    52,   165,   211,    16,     3,    74,
-      75,    76,    77,    49,    79,    51,    52,    53,    27,     0,
-      17,    18,   211,     4,     5,    17,    18,     3,     9,    10,
-      11,    12,    13,    14,    15,    27,     3,     3,    19,    20,
-      21,     3,    44,    45,    25,    26,    48,    38,    39,    40,
-      41,    42,    43,    36,    35,    46,    17,    18,    49,    46,
-      51,    52,    53,     8,    44,    45,    46,    46,    48,    17,
-      18,    46,    52,    17,    18,    46,    30,    18,     3,     3,
-      33,    46,    46,    16,    34,    37,    46,     3,     3,    27,
-      46,    46,    29,    16,   159,    31,     3,    46,    38,    34,
-      46,    48,    28,    46,    46,    18,    16,    46,    36,     3,
-      18,    32,    46,     6,    46,    46,    17,    46,    16,    46,
-      17,     3,    27,    29,    46,    44,    46,    18,    46,    46,
-       3,    34,    46,    18,    46,     3,     3,    17,     3,    18,
-      17,     3,    46,   174,    46,   167,    46,    46,   132,   229,
-     151,   217,   226,   104,    -1,    -1,   119,   204,    -1,    -1,
-      -1,   120,    -1,    -1,    -1,    -1,    -1,    -1,    79
+       5,   130,   149,   102,   160,     6,   191,     8,    10,    16,
+      18,    17,    10,    22,    23,    24,    16,    16,    34,    46,
+     149,    16,     6,    31,     8,   210,    16,    27,   184,    27,
+      46,    16,     7,     3,   163,    28,    41,    46,    30,    46,
+      46,    17,    47,    49,    46,    46,   231,    46,    46,    44,
+      45,    46,    17,    48,    49,   211,    46,    52,    17,    44,
+      45,    46,     3,    48,    46,   212,   165,    52,     3,    74,
+      75,    76,    77,    49,    79,    51,    52,    53,     3,    17,
+      18,    44,    45,   212,    49,    48,    51,    52,    53,    27,
+      49,     0,    51,    52,    53,     4,     5,    17,    18,     3,
+       9,    10,    11,    12,    13,    14,    15,     3,    36,    49,
+      19,    20,    21,    53,    17,    18,    25,    26,     8,    38,
+      39,    40,    41,    42,    43,    46,    35,    46,    17,    18,
+      49,    46,    51,    52,    53,    46,    44,    45,    46,    49,
+      48,    51,    52,    53,    52,    17,    18,    17,    18,    46,
+      30,    18,     3,     3,   159,    46,    33,    16,    46,    37,
+      34,    46,     3,     3,    27,    46,    31,    46,    29,    16,
+      46,     3,    34,    48,    38,    46,    28,    46,    46,    18,
+      16,    36,     3,   188,    18,    16,    46,    32,    46,    46,
+      46,     6,    17,    46,    17,     3,    29,    46,    46,    27,
+      44,    18,     3,    46,    46,    34,    18,     3,    46,     3,
+     215,    17,     3,    18,    17,     3,    46,   174,   167,    46,
+      46,   151,    46,   220,   205,   132,   229,   119,   232,    -1,
+      -1,   104,    -1,    79,   120
 };
 
 /* YYSTOS[STATE-NUM] -- The symbol kind of the accessing symbol of
@@ -1041,12 +1290,13 @@ static const yytype_int8 yystos[] =
        3,    18,    38,    39,    40,    41,    42,    43,    46,   103,
       32,   101,    46,    52,    82,    83,     6,    72,    17,    16,
       46,    73,    46,    68,    16,    17,    18,    17,    17,    46,
-      89,    90,    29,    91,    34,    46,    83,    78,    46,    84,
-     102,    82,   100,    46,    71,     3,    44,    74,    46,    17,
-      18,    68,    46,    27,    18,    46,    92,    93,     3,   102,
-      34,    18,    81,    46,   101,     3,     3,    17,     3,    46,
-      17,    46,    90,    10,    27,    46,    18,   101,   102,    83,
-      17,    73,     3,    46,    93,   101,    81,    10,    46
+      89,    90,    29,    91,    34,    46,    83,    78,    16,    46,
+      84,   102,    82,   100,    46,    71,     3,    44,    74,    46,
+      17,    18,    68,    46,    27,    18,    46,    92,    93,     3,
+     102,    34,    18,    81,    84,    16,    46,   101,     3,     3,
+      17,     3,    46,    17,    46,    90,    10,    27,    46,    18,
+     101,   102,    83,    17,    17,    84,    73,     3,    46,    93,
+     101,    81,    17,    10,    46
 };
 
 /* YYR1[RULE-NUM] -- Symbol kind of the left-hand side of rule RULE-NUM.  */
@@ -1063,8 +1313,8 @@ static const yytype_int8 yyr1[] =
       91,    91,    92,    92,    93,    93,    93,    93,    93,    93,
       94,    94,    95,    96,    96,    97,    97,    97,    97,    97,
       97,    97,    97,    98,    98,    99,    99,    99,   100,   100,
-     101,   101,   102,   102,   102,   103,   103,   103,   103,   103,
-     103,   104
+     101,   101,   102,   102,   102,   102,   102,   103,   103,   103,
+     103,   103,   103,   104
 };
 
 /* YYR2[RULE-NUM] -- Number of symbols on the right-hand side of rule RULE-NUM.  */
@@ -1081,8 +1331,8 @@ static const yytype_int8 yyr2[] =
        0,     2,     1,     3,     1,     2,     4,     2,     3,     4,
        1,     3,     2,     0,     3,     1,     1,     4,     3,     6,
        6,     4,     6,     1,     3,     1,     6,     7,     0,     3,
-       0,     3,     3,     3,     4,     1,     1,     1,     1,     1,
-       1,     8
+       0,     3,     3,     3,     5,     6,     4,     1,     1,     1,
+       1,     1,     1,     8
 };
 
 
@@ -1554,81 +1804,81 @@ yyreduce:
   switch (yyn)
     {
   case 21: /* exit: EXIT SEMICOLON  */
-#line 336 "yacc_sql.y"
+#line 581 "yacc_sql.y"
                    {
         CONTEXT->ssql->flag=SCF_EXIT;//"exit";
     }
-#line 1562 "yacc_sql.tab.c"
+#line 1812 "yacc_sql.tab.c"
     break;
 
   case 22: /* help: HELP SEMICOLON  */
-#line 341 "yacc_sql.y"
+#line 586 "yacc_sql.y"
                    {
         CONTEXT->ssql->flag=SCF_HELP;//"help";
     }
-#line 1570 "yacc_sql.tab.c"
+#line 1820 "yacc_sql.tab.c"
     break;
 
   case 23: /* sync: SYNC SEMICOLON  */
-#line 346 "yacc_sql.y"
+#line 591 "yacc_sql.y"
                    {
       CONTEXT->ssql->flag = SCF_SYNC;
     }
-#line 1578 "yacc_sql.tab.c"
+#line 1828 "yacc_sql.tab.c"
     break;
 
   case 24: /* begin: TRX_BEGIN SEMICOLON  */
-#line 352 "yacc_sql.y"
+#line 597 "yacc_sql.y"
                         {
       CONTEXT->ssql->flag = SCF_BEGIN;
     }
-#line 1586 "yacc_sql.tab.c"
+#line 1836 "yacc_sql.tab.c"
     break;
 
   case 25: /* commit: TRX_COMMIT SEMICOLON  */
-#line 358 "yacc_sql.y"
+#line 603 "yacc_sql.y"
                          {
       CONTEXT->ssql->flag = SCF_COMMIT;
     }
-#line 1594 "yacc_sql.tab.c"
+#line 1844 "yacc_sql.tab.c"
     break;
 
   case 26: /* rollback: TRX_ROLLBACK SEMICOLON  */
-#line 364 "yacc_sql.y"
+#line 609 "yacc_sql.y"
                            {
       CONTEXT->ssql->flag = SCF_ROLLBACK;
     }
-#line 1602 "yacc_sql.tab.c"
+#line 1852 "yacc_sql.tab.c"
     break;
 
   case 27: /* drop_table: DROP TABLE ID SEMICOLON  */
-#line 370 "yacc_sql.y"
+#line 615 "yacc_sql.y"
                             {
         CONTEXT->ssql->flag = SCF_DROP_TABLE;//"drop_table";
         drop_table_init(&CONTEXT->ssql->sstr.drop_table, (yyvsp[-1].string));
     }
-#line 1611 "yacc_sql.tab.c"
+#line 1861 "yacc_sql.tab.c"
     break;
 
   case 28: /* show_tables: SHOW TABLES SEMICOLON  */
-#line 376 "yacc_sql.y"
+#line 621 "yacc_sql.y"
                           {
       CONTEXT->ssql->flag = SCF_SHOW_TABLES;
     }
-#line 1619 "yacc_sql.tab.c"
+#line 1869 "yacc_sql.tab.c"
     break;
 
   case 29: /* desc_table: DESC ID SEMICOLON  */
-#line 382 "yacc_sql.y"
+#line 627 "yacc_sql.y"
                       {
       CONTEXT->ssql->flag = SCF_DESC_TABLE;
       desc_table_init(&CONTEXT->ssql->sstr.desc_table, (yyvsp[-1].string));
     }
-#line 1628 "yacc_sql.tab.c"
+#line 1878 "yacc_sql.tab.c"
     break;
 
   case 30: /* create_index: CREATE INDEX ID ON ID LBRACE index_attr_list RBRACE SEMICOLON  */
-#line 390 "yacc_sql.y"
+#line 635 "yacc_sql.y"
                 {
 			CONTEXT->ssql->flag = SCF_CREATE_INDEX;//"create_index";
 			CreateIndex *ci = &CONTEXT->ssql->sstr.create_index;
@@ -1639,11 +1889,11 @@ yyreduce:
 			free((yyvsp[-6].string));
 			free((yyvsp[-4].string));
 		}
-#line 1643 "yacc_sql.tab.c"
+#line 1893 "yacc_sql.tab.c"
     break;
 
   case 31: /* create_index: CREATE ID INDEX ID ON ID LBRACE index_attr_list RBRACE SEMICOLON  */
-#line 402 "yacc_sql.y"
+#line 647 "yacc_sql.y"
                 {
 			if (0 != strcasecmp((yyvsp[-8].string), "unique")) {
 				CONTEXT->ssql->flag = SCF_ERROR;
@@ -1659,20 +1909,20 @@ yyreduce:
 			free((yyvsp[-6].string));
 			free((yyvsp[-4].string));
 		}
-#line 1663 "yacc_sql.tab.c"
+#line 1913 "yacc_sql.tab.c"
     break;
 
   case 32: /* index_attr_list: ID  */
-#line 420 "yacc_sql.y"
+#line 665 "yacc_sql.y"
        {
         CONTEXT->ssql->sstr.create_index.attributes[0] = (yyvsp[0].string);
         CONTEXT->ssql->sstr.create_index.attribute_num = 1;
       }
-#line 1672 "yacc_sql.tab.c"
+#line 1922 "yacc_sql.tab.c"
     break;
 
   case 33: /* index_attr_list: index_attr_list COMMA ID  */
-#line 424 "yacc_sql.y"
+#line 669 "yacc_sql.y"
                                {
         size_t n = CONTEXT->ssql->sstr.create_index.attribute_num;
         if (n < MAX_NUM) {
@@ -1682,20 +1932,20 @@ yyreduce:
           free((yyvsp[0].string));
         }
       }
-#line 1686 "yacc_sql.tab.c"
+#line 1936 "yacc_sql.tab.c"
     break;
 
   case 34: /* drop_index: DROP INDEX ID SEMICOLON  */
-#line 437 "yacc_sql.y"
+#line 682 "yacc_sql.y"
                 {
 			CONTEXT->ssql->flag=SCF_DROP_INDEX;//"drop_index";
 			drop_index_init(&CONTEXT->ssql->sstr.drop_index, (yyvsp[-1].string));
 		}
-#line 1695 "yacc_sql.tab.c"
+#line 1945 "yacc_sql.tab.c"
     break;
 
   case 35: /* create_table: CREATE TABLE ID LBRACE attr_def attr_def_list RBRACE SEMICOLON  */
-#line 444 "yacc_sql.y"
+#line 689 "yacc_sql.y"
                 {
 			CONTEXT->ssql->flag=SCF_CREATE_TABLE;//"create_table";
 			// CONTEXT->ssql->sstr.create_table.attribute_count = CONTEXT->value_length;
@@ -1703,17 +1953,17 @@ yyreduce:
 			//临时变量清零	
 			CONTEXT->value_length = 0;
 		}
-#line 1707 "yacc_sql.tab.c"
+#line 1957 "yacc_sql.tab.c"
     break;
 
   case 37: /* attr_def_list: COMMA attr_def attr_def_list  */
-#line 454 "yacc_sql.y"
+#line 699 "yacc_sql.y"
                                    {    }
-#line 1713 "yacc_sql.tab.c"
+#line 1963 "yacc_sql.tab.c"
     break;
 
   case 38: /* attr_def: ID_get type LBRACE number RBRACE attr_constraint  */
-#line 459 "yacc_sql.y"
+#line 704 "yacc_sql.y"
                 {
 			AttrInfo attribute;
 			CONTEXT->type_len = 0;
@@ -1725,11 +1975,11 @@ yyreduce:
 			// CONTEXT->ssql->sstr.create_table.attributes[CONTEXT->value_length].length = $4;
 			CONTEXT->value_length++;
 		}
-#line 1729 "yacc_sql.tab.c"
+#line 1979 "yacc_sql.tab.c"
     break;
 
   case 39: /* attr_def: ID_get type attr_constraint  */
-#line 471 "yacc_sql.y"
+#line 716 "yacc_sql.y"
                 {
 			AttrInfo attribute;
 			attr_info_init(&attribute, CONTEXT->id, (yyvsp[-1].number), CONTEXT->type_len > 0 ? CONTEXT->type_len : 4, CONTEXT->nullable);
@@ -1741,17 +1991,17 @@ yyreduce:
 			// CONTEXT->ssql->sstr.create_table.attributes[CONTEXT->value_length].length=4; // default attribute length
 			CONTEXT->value_length++;
 		}
-#line 1745 "yacc_sql.tab.c"
+#line 1995 "yacc_sql.tab.c"
     break;
 
   case 40: /* attr_constraint: %empty  */
-#line 485 "yacc_sql.y"
+#line 730 "yacc_sql.y"
                 { CONTEXT->nullable = 0; }
-#line 1751 "yacc_sql.tab.c"
+#line 2001 "yacc_sql.tab.c"
     break;
 
   case 41: /* attr_constraint: ID  */
-#line 486 "yacc_sql.y"
+#line 731 "yacc_sql.y"
          {
         if (0 == strcasecmp((yyvsp[0].string), "nullable")) {
           CONTEXT->nullable = 1;
@@ -1761,11 +2011,11 @@ yyreduce:
         }
         free((yyvsp[0].string));
       }
-#line 1765 "yacc_sql.tab.c"
+#line 2015 "yacc_sql.tab.c"
     break;
 
   case 42: /* attr_constraint: ID ID  */
-#line 495 "yacc_sql.y"
+#line 740 "yacc_sql.y"
             {
         if (0 == strcasecmp((yyvsp[-1].string), "not") && 0 == strcasecmp((yyvsp[0].string), "null")) {
           CONTEXT->nullable = 0;
@@ -1776,35 +2026,35 @@ yyreduce:
         free((yyvsp[-1].string));
         free((yyvsp[0].string));
       }
-#line 1780 "yacc_sql.tab.c"
+#line 2030 "yacc_sql.tab.c"
     break;
 
   case 43: /* number: NUMBER  */
-#line 508 "yacc_sql.y"
+#line 753 "yacc_sql.y"
                        {(yyval.number) = (yyvsp[0].number);}
-#line 1786 "yacc_sql.tab.c"
+#line 2036 "yacc_sql.tab.c"
     break;
 
   case 44: /* type: INT_T  */
-#line 511 "yacc_sql.y"
+#line 756 "yacc_sql.y"
               { (yyval.number)=INTS; }
-#line 1792 "yacc_sql.tab.c"
+#line 2042 "yacc_sql.tab.c"
     break;
 
   case 45: /* type: STRING_T  */
-#line 512 "yacc_sql.y"
+#line 757 "yacc_sql.y"
                   { (yyval.number)=CHARS; }
-#line 1798 "yacc_sql.tab.c"
+#line 2048 "yacc_sql.tab.c"
     break;
 
   case 46: /* type: FLOAT_T  */
-#line 513 "yacc_sql.y"
+#line 758 "yacc_sql.y"
                  { (yyval.number)=FLOATS; }
-#line 1804 "yacc_sql.tab.c"
+#line 2054 "yacc_sql.tab.c"
     break;
 
   case 47: /* type: ID  */
-#line 514 "yacc_sql.y"
+#line 759 "yacc_sql.y"
             {
 		CONTEXT->type_len = 0;
 		if (0 == strcasecmp((yyvsp[0].string), "date")) {
@@ -1818,20 +2068,20 @@ yyreduce:
 		}
 		free((yyvsp[0].string));
        }
-#line 1822 "yacc_sql.tab.c"
+#line 2072 "yacc_sql.tab.c"
     break;
 
   case 48: /* ID_get: ID  */
-#line 530 "yacc_sql.y"
+#line 775 "yacc_sql.y"
         {
 		char *temp=(yyvsp[0].string); 
 		snprintf(CONTEXT->id, sizeof(CONTEXT->id), "%s", temp);
 	}
-#line 1831 "yacc_sql.tab.c"
+#line 2081 "yacc_sql.tab.c"
     break;
 
   case 49: /* insert: INSERT INTO ID VALUES row_list SEMICOLON  */
-#line 539 "yacc_sql.y"
+#line 784 "yacc_sql.y"
                 {
 			CONTEXT->ssql->flag=SCF_INSERT;//"insert";
 			inserts_init(&CONTEXT->ssql->sstr.insertion, (yyvsp[-3].string), CONTEXT->values, CONTEXT->value_length,
@@ -1841,64 +2091,64 @@ yyreduce:
       CONTEXT->value_length=0;
       CONTEXT->row_num=0;
     }
-#line 1845 "yacc_sql.tab.c"
+#line 2095 "yacc_sql.tab.c"
     break;
 
   case 52: /* $@1: %empty  */
-#line 555 "yacc_sql.y"
+#line 800 "yacc_sql.y"
            { CONTEXT->row_start = CONTEXT->value_length; }
-#line 1851 "yacc_sql.tab.c"
+#line 2101 "yacc_sql.tab.c"
     break;
 
   case 53: /* row: LBRACE $@1 signed_value value_list RBRACE  */
-#line 556 "yacc_sql.y"
+#line 801 "yacc_sql.y"
     {
       CONTEXT->row_value_num[CONTEXT->row_num++] = CONTEXT->value_length - CONTEXT->row_start;
     }
-#line 1859 "yacc_sql.tab.c"
+#line 2109 "yacc_sql.tab.c"
     break;
 
   case 55: /* value_list: COMMA signed_value value_list  */
-#line 563 "yacc_sql.y"
+#line 808 "yacc_sql.y"
                                      { 
   		// CONTEXT->values[CONTEXT->value_length++] = *$2;
 	  }
-#line 1867 "yacc_sql.tab.c"
+#line 2117 "yacc_sql.tab.c"
     break;
 
   case 56: /* value: NUMBER  */
-#line 568 "yacc_sql.y"
+#line 813 "yacc_sql.y"
           {	
   		value_init_integer(&CONTEXT->values[CONTEXT->value_length++], (yyvsp[0].number));
 		}
-#line 1875 "yacc_sql.tab.c"
+#line 2125 "yacc_sql.tab.c"
     break;
 
   case 57: /* value: FLOAT  */
-#line 571 "yacc_sql.y"
+#line 816 "yacc_sql.y"
           {
   		value_init_float(&CONTEXT->values[CONTEXT->value_length++], (yyvsp[0].floats));
 		}
-#line 1883 "yacc_sql.tab.c"
+#line 2133 "yacc_sql.tab.c"
     break;
 
   case 58: /* value: SSS  */
-#line 574 "yacc_sql.y"
+#line 819 "yacc_sql.y"
          {
 			(yyvsp[0].string) = substr((yyvsp[0].string),1,strlen((yyvsp[0].string))-2);
   		value_init_string(&CONTEXT->values[CONTEXT->value_length++], (yyvsp[0].string));
 		}
-#line 1892 "yacc_sql.tab.c"
+#line 2142 "yacc_sql.tab.c"
     break;
 
   case 59: /* signed_value: value  */
-#line 583 "yacc_sql.y"
+#line 828 "yacc_sql.y"
           { (yyval.value1) = &CONTEXT->values[CONTEXT->value_length - 1]; }
-#line 1898 "yacc_sql.tab.c"
+#line 2148 "yacc_sql.tab.c"
     break;
 
   case 60: /* signed_value: '-' value  */
-#line 584 "yacc_sql.y"
+#line 829 "yacc_sql.y"
                 {
         Value *v = &CONTEXT->values[CONTEXT->value_length - 1];
         if (v->type == INTS) {
@@ -1911,11 +2161,11 @@ yyreduce:
         }
         (yyval.value1) = v;
       }
-#line 1915 "yacc_sql.tab.c"
+#line 2165 "yacc_sql.tab.c"
     break;
 
   case 61: /* signed_value: ID  */
-#line 596 "yacc_sql.y"
+#line 841 "yacc_sql.y"
          {
         if (0 != strcasecmp((yyvsp[0].string), "null")) {
           CONTEXT->ssql->flag = SCF_ERROR;
@@ -1926,23 +2176,26 @@ yyreduce:
         value_init_null(v);
         (yyval.value1) = v;
       }
-#line 1930 "yacc_sql.tab.c"
+#line 2180 "yacc_sql.tab.c"
     break;
 
   case 62: /* expr: value  */
-#line 610 "yacc_sql.y"
+#line 855 "yacc_sql.y"
           {
         Value *v = &CONTEXT->values[CONTEXT->value_length - 1];
         (yyval.expr) = expr_node_from_value(v);
         if ((yyval.expr) == NULL) { CONTEXT->ssql->flag = SCF_ERROR; }
       }
-#line 1940 "yacc_sql.tab.c"
+#line 2190 "yacc_sql.tab.c"
     break;
 
   case 63: /* expr: ID  */
-#line 615 "yacc_sql.y"
+#line 860 "yacc_sql.y"
          {
-        if (0 == strcasecmp((yyvsp[0].string), "null")) {
+        Selects *sub_selects = sub_query_by_name((yyvsp[0].string));
+        if (sub_selects != NULL) {
+          (yyval.expr) = expr_node_subquery(sub_selects);
+        } else if (0 == strcasecmp((yyvsp[0].string), "null")) {
           Value null_value;
           value_init_null(&null_value);
           (yyval.expr) = expr_node_from_value(&null_value);
@@ -1951,69 +2204,69 @@ yyreduce:
         }
         free((yyvsp[0].string));
       }
-#line 1955 "yacc_sql.tab.c"
+#line 2208 "yacc_sql.tab.c"
     break;
 
   case 64: /* expr: ID DOT ID  */
-#line 625 "yacc_sql.y"
+#line 873 "yacc_sql.y"
                 {
         (yyval.expr) = expr_node_from_attr((yyvsp[-2].string), (yyvsp[0].string));
         free((yyvsp[-2].string));
         free((yyvsp[0].string));
       }
-#line 1965 "yacc_sql.tab.c"
+#line 2218 "yacc_sql.tab.c"
     break;
 
   case 65: /* expr: LBRACE expr RBRACE  */
-#line 630 "yacc_sql.y"
+#line 878 "yacc_sql.y"
                          {
         (yyval.expr) = expr_node_paren((yyvsp[-1].expr));
       }
-#line 1973 "yacc_sql.tab.c"
+#line 2226 "yacc_sql.tab.c"
     break;
 
   case 66: /* expr: '-' expr  */
-#line 633 "yacc_sql.y"
+#line 881 "yacc_sql.y"
                          {
         (yyval.expr) = expr_node_unary(EXPR_OP_SUB, (yyvsp[0].expr));
       }
-#line 1981 "yacc_sql.tab.c"
+#line 2234 "yacc_sql.tab.c"
     break;
 
   case 67: /* expr: expr '+' expr  */
-#line 636 "yacc_sql.y"
+#line 884 "yacc_sql.y"
                     {
         (yyval.expr) = expr_node_binary(EXPR_OP_ADD, (yyvsp[-2].expr), (yyvsp[0].expr));
       }
-#line 1989 "yacc_sql.tab.c"
+#line 2242 "yacc_sql.tab.c"
     break;
 
   case 68: /* expr: expr '-' expr  */
-#line 639 "yacc_sql.y"
+#line 887 "yacc_sql.y"
                     {
         (yyval.expr) = expr_node_binary(EXPR_OP_SUB, (yyvsp[-2].expr), (yyvsp[0].expr));
       }
-#line 1997 "yacc_sql.tab.c"
+#line 2250 "yacc_sql.tab.c"
     break;
 
   case 69: /* expr: expr STAR expr  */
-#line 642 "yacc_sql.y"
+#line 890 "yacc_sql.y"
                      {
         (yyval.expr) = expr_node_binary(EXPR_OP_MUL, (yyvsp[-2].expr), (yyvsp[0].expr));
       }
-#line 2005 "yacc_sql.tab.c"
+#line 2258 "yacc_sql.tab.c"
     break;
 
   case 70: /* expr: expr '/' expr  */
-#line 645 "yacc_sql.y"
+#line 893 "yacc_sql.y"
                     {
         (yyval.expr) = expr_node_binary(EXPR_OP_DIV, (yyvsp[-2].expr), (yyvsp[0].expr));
       }
-#line 2013 "yacc_sql.tab.c"
+#line 2266 "yacc_sql.tab.c"
     break;
 
   case 71: /* delete: DELETE FROM ID where SEMICOLON  */
-#line 652 "yacc_sql.y"
+#line 900 "yacc_sql.y"
                 {
 			CONTEXT->ssql->flag = SCF_DELETE;//"delete";
 			deletes_init_relation(&CONTEXT->ssql->sstr.deletion, (yyvsp[-2].string));
@@ -2021,11 +2274,11 @@ yyreduce:
 					CONTEXT->conditions, CONTEXT->condition_length);
 			CONTEXT->condition_length = 0;	
     }
-#line 2025 "yacc_sql.tab.c"
+#line 2278 "yacc_sql.tab.c"
     break;
 
   case 72: /* update: UPDATE ID SET ID EQ signed_value where SEMICOLON  */
-#line 662 "yacc_sql.y"
+#line 910 "yacc_sql.y"
                 {
 			CONTEXT->ssql->flag = SCF_UPDATE;//"update";
 			Value *value = &CONTEXT->values[0];
@@ -2033,11 +2286,11 @@ yyreduce:
 					CONTEXT->conditions, CONTEXT->condition_length);
 			CONTEXT->condition_length = 0;
 		}
-#line 2037 "yacc_sql.tab.c"
+#line 2290 "yacc_sql.tab.c"
     break;
 
   case 73: /* select: SELECT select_attr FROM from_list where group_clause order_clause SEMICOLON  */
-#line 672 "yacc_sql.y"
+#line 920 "yacc_sql.y"
                 {
 
 			selects_append_conditions(&CONTEXT->ssql->sstr.selection, CONTEXT->conditions, CONTEXT->condition_length);
@@ -2051,22 +2304,22 @@ yyreduce:
 			CONTEXT->select_length=0;
 			CONTEXT->value_length = 0;
 	}
-#line 2055 "yacc_sql.tab.c"
+#line 2308 "yacc_sql.tab.c"
     break;
 
   case 78: /* group_item: ID  */
-#line 698 "yacc_sql.y"
+#line 946 "yacc_sql.y"
        {
 		RelAttr attr;
 		relation_attr_init(&attr, NULL, (yyvsp[0].string));
 		selects_append_group_by(&CONTEXT->ssql->sstr.selection, &attr);
 		free((yyvsp[0].string));
 	}
-#line 2066 "yacc_sql.tab.c"
+#line 2319 "yacc_sql.tab.c"
     break;
 
   case 79: /* group_item: ID DOT ID  */
-#line 704 "yacc_sql.y"
+#line 952 "yacc_sql.y"
                 {
 		RelAttr attr;
 		relation_attr_init(&attr, (yyvsp[-2].string), (yyvsp[0].string));
@@ -2074,33 +2327,33 @@ yyreduce:
 		free((yyvsp[-2].string));
 		free((yyvsp[0].string));
 	}
-#line 2078 "yacc_sql.tab.c"
+#line 2331 "yacc_sql.tab.c"
     break;
 
   case 84: /* order_item: ID  */
-#line 724 "yacc_sql.y"
+#line 972 "yacc_sql.y"
        {
 		RelAttr attr;
 		relation_attr_init(&attr, NULL, (yyvsp[0].string));
 		selects_append_order_by(&CONTEXT->ssql->sstr.selection, &attr, 1);
 		free((yyvsp[0].string));
 	}
-#line 2089 "yacc_sql.tab.c"
+#line 2342 "yacc_sql.tab.c"
     break;
 
   case 85: /* order_item: ID DESC  */
-#line 730 "yacc_sql.y"
+#line 978 "yacc_sql.y"
               {
 		RelAttr attr;
 		relation_attr_init(&attr, NULL, (yyvsp[-1].string));
 		selects_append_order_by(&CONTEXT->ssql->sstr.selection, &attr, 0);
 		free((yyvsp[-1].string));
 	}
-#line 2100 "yacc_sql.tab.c"
+#line 2353 "yacc_sql.tab.c"
     break;
 
   case 86: /* order_item: ID DOT ID DESC  */
-#line 736 "yacc_sql.y"
+#line 984 "yacc_sql.y"
                      {
 		RelAttr attr;
 		relation_attr_init(&attr, (yyvsp[-3].string), (yyvsp[-1].string));
@@ -2108,11 +2361,11 @@ yyreduce:
 		free((yyvsp[-3].string));
 		free((yyvsp[-1].string));
 	}
-#line 2112 "yacc_sql.tab.c"
+#line 2365 "yacc_sql.tab.c"
     break;
 
   case 87: /* order_item: ID ID  */
-#line 743 "yacc_sql.y"
+#line 991 "yacc_sql.y"
             {
 		int asc = 1;
 		if (0 == strcasecmp((yyvsp[0].string), "desc")) {
@@ -2127,11 +2380,11 @@ yyreduce:
 		free((yyvsp[-1].string));
 		free((yyvsp[0].string));
 	}
-#line 2131 "yacc_sql.tab.c"
+#line 2384 "yacc_sql.tab.c"
     break;
 
   case 88: /* order_item: ID DOT ID  */
-#line 757 "yacc_sql.y"
+#line 1005 "yacc_sql.y"
                 {
 		RelAttr attr;
 		relation_attr_init(&attr, (yyvsp[-2].string), (yyvsp[0].string));
@@ -2139,11 +2392,11 @@ yyreduce:
 		free((yyvsp[-2].string));
 		free((yyvsp[0].string));
 	}
-#line 2143 "yacc_sql.tab.c"
+#line 2396 "yacc_sql.tab.c"
     break;
 
   case 89: /* order_item: ID DOT ID ID  */
-#line 764 "yacc_sql.y"
+#line 1012 "yacc_sql.y"
                    {
 		int asc = 1;
 		if (0 == strcasecmp((yyvsp[0].string), "desc")) {
@@ -2159,33 +2412,33 @@ yyreduce:
 		free((yyvsp[-1].string));
 		free((yyvsp[0].string));
 	}
-#line 2163 "yacc_sql.tab.c"
+#line 2416 "yacc_sql.tab.c"
     break;
 
   case 90: /* agg_arg_tail: ID  */
-#line 782 "yacc_sql.y"
+#line 1030 "yacc_sql.y"
        { free((yyvsp[0].string)); }
-#line 2169 "yacc_sql.tab.c"
+#line 2422 "yacc_sql.tab.c"
     break;
 
   case 91: /* agg_arg_tail: agg_arg_tail COMMA ID  */
-#line 783 "yacc_sql.y"
+#line 1031 "yacc_sql.y"
                             { free((yyvsp[0].string)); }
-#line 2175 "yacc_sql.tab.c"
+#line 2428 "yacc_sql.tab.c"
     break;
 
   case 95: /* select_item: STAR  */
-#line 796 "yacc_sql.y"
+#line 1044 "yacc_sql.y"
          {
 			RelAttr attr;
 			relation_attr_init(&attr, NULL, "*");
 			selects_append_attribute(&CONTEXT->ssql->sstr.selection, &attr);
 		}
-#line 2185 "yacc_sql.tab.c"
+#line 2438 "yacc_sql.tab.c"
     break;
 
   case 96: /* select_item: expr  */
-#line 801 "yacc_sql.y"
+#line 1049 "yacc_sql.y"
            {
 			RelAttr attr;
 			if ((yyvsp[0].expr) != NULL && (yyvsp[0].expr)->type == EXPR_ATTR_NODE) {
@@ -2196,11 +2449,11 @@ yyreduce:
 			}
 			selects_append_attribute(&CONTEXT->ssql->sstr.selection, &attr);
 		}
-#line 2200 "yacc_sql.tab.c"
+#line 2453 "yacc_sql.tab.c"
     break;
 
   case 97: /* select_item: ID LBRACE STAR RBRACE  */
-#line 811 "yacc_sql.y"
+#line 1059 "yacc_sql.y"
                                 {
 			int agg = agg_type_of_name((yyvsp[-3].string));
 			free((yyvsp[-3].string));
@@ -2209,11 +2462,11 @@ yyreduce:
 			attr.agg_type = agg;
 			selects_append_attribute(&CONTEXT->ssql->sstr.selection, &attr);
 		}
-#line 2213 "yacc_sql.tab.c"
+#line 2466 "yacc_sql.tab.c"
     break;
 
   case 98: /* select_item: ID LBRACE RBRACE  */
-#line 819 "yacc_sql.y"
+#line 1067 "yacc_sql.y"
                            {
 			int agg = agg_type_of_name((yyvsp[-2].string));
 			free((yyvsp[-2].string));
@@ -2222,11 +2475,11 @@ yyreduce:
 			attr.agg_type = agg;
 			selects_append_attribute(&CONTEXT->ssql->sstr.selection, &attr);
 		}
-#line 2226 "yacc_sql.tab.c"
+#line 2479 "yacc_sql.tab.c"
     break;
 
   case 99: /* select_item: ID LBRACE ID COMMA agg_arg_tail RBRACE  */
-#line 827 "yacc_sql.y"
+#line 1075 "yacc_sql.y"
                                                  {
 			int agg = agg_type_of_name((yyvsp[-5].string));
 			free((yyvsp[-5].string));
@@ -2235,11 +2488,11 @@ yyreduce:
 			attr.agg_type = agg == AGG_NONE ? AGG_COUNT : agg;
 			selects_append_attribute(&CONTEXT->ssql->sstr.selection, &attr);
 		}
-#line 2239 "yacc_sql.tab.c"
+#line 2492 "yacc_sql.tab.c"
     break;
 
   case 100: /* select_item: ID LBRACE STAR COMMA agg_arg_tail RBRACE  */
-#line 835 "yacc_sql.y"
+#line 1083 "yacc_sql.y"
                                                    {
 			int agg = agg_type_of_name((yyvsp[-5].string));
 			free((yyvsp[-5].string));
@@ -2248,11 +2501,11 @@ yyreduce:
 			attr.agg_type = agg == AGG_NONE ? AGG_COUNT : agg;
 			selects_append_attribute(&CONTEXT->ssql->sstr.selection, &attr);
 		}
-#line 2252 "yacc_sql.tab.c"
+#line 2505 "yacc_sql.tab.c"
     break;
 
   case 101: /* select_item: ID LBRACE ID RBRACE  */
-#line 843 "yacc_sql.y"
+#line 1091 "yacc_sql.y"
                               {
 			int agg = agg_type_of_name((yyvsp[-3].string));
 			free((yyvsp[-3].string));
@@ -2262,11 +2515,11 @@ yyreduce:
 			selects_append_attribute(&CONTEXT->ssql->sstr.selection, &attr);
 			free((yyvsp[-1].string));
 		}
-#line 2266 "yacc_sql.tab.c"
+#line 2519 "yacc_sql.tab.c"
     break;
 
   case 102: /* select_item: ID LBRACE ID DOT ID RBRACE  */
-#line 852 "yacc_sql.y"
+#line 1100 "yacc_sql.y"
                                      {
 			int agg = agg_type_of_name((yyvsp[-5].string));
 			free((yyvsp[-5].string));
@@ -2277,51 +2530,51 @@ yyreduce:
 			free((yyvsp[-3].string));
 			free((yyvsp[-1].string));
 		}
-#line 2281 "yacc_sql.tab.c"
+#line 2534 "yacc_sql.tab.c"
     break;
 
   case 105: /* from_item: ID  */
-#line 888 "yacc_sql.y"
+#line 1136 "yacc_sql.y"
        {
         selects_append_relation(&CONTEXT->ssql->sstr.selection, (yyvsp[0].string));
       }
-#line 2289 "yacc_sql.tab.c"
+#line 2542 "yacc_sql.tab.c"
     break;
 
   case 106: /* from_item: from_item ID ID ON condition condition_list  */
-#line 891 "yacc_sql.y"
+#line 1139 "yacc_sql.y"
                                                   {  /* inner join t on ... */
         selects_append_relation(&CONTEXT->ssql->sstr.selection, (yyvsp[-2].string));
       }
-#line 2297 "yacc_sql.tab.c"
+#line 2550 "yacc_sql.tab.c"
     break;
 
   case 107: /* from_item: from_item ID ID ID ON condition condition_list  */
-#line 894 "yacc_sql.y"
+#line 1142 "yacc_sql.y"
                                                      {  /* inner/left/right join t on ... */
         selects_append_relation(&CONTEXT->ssql->sstr.selection, (yyvsp[-2].string));
       }
-#line 2305 "yacc_sql.tab.c"
+#line 2558 "yacc_sql.tab.c"
     break;
 
   case 109: /* where: WHERE condition condition_list  */
-#line 900 "yacc_sql.y"
+#line 1148 "yacc_sql.y"
                                      {	
 				// CONTEXT->conditions[CONTEXT->condition_length++]=*$2;
 			}
-#line 2313 "yacc_sql.tab.c"
+#line 2566 "yacc_sql.tab.c"
     break;
 
   case 111: /* condition_list: AND condition condition_list  */
-#line 906 "yacc_sql.y"
+#line 1154 "yacc_sql.y"
                                    {
 				// CONTEXT->conditions[CONTEXT->condition_length++]=*$2;
 			}
-#line 2321 "yacc_sql.tab.c"
+#line 2574 "yacc_sql.tab.c"
     break;
 
   case 112: /* condition: expr comOp expr  */
-#line 912 "yacc_sql.y"
+#line 1160 "yacc_sql.y"
                 {
 			Condition condition;
 			memset(&condition, 0, sizeof(condition));
@@ -2330,11 +2583,11 @@ yyreduce:
 			condition.right_expr = (yyvsp[0].expr);
 			CONTEXT->conditions[CONTEXT->condition_length++] = condition;
 		}
-#line 2334 "yacc_sql.tab.c"
+#line 2587 "yacc_sql.tab.c"
     break;
 
   case 113: /* condition: expr ID ID  */
-#line 921 "yacc_sql.y"
+#line 1169 "yacc_sql.y"
                 {
 			Condition condition;
 			memset(&condition, 0, sizeof(condition));
@@ -2352,11 +2605,52 @@ yyreduce:
 			free((yyvsp[-1].string));
 			free((yyvsp[0].string));
 		}
-#line 2356 "yacc_sql.tab.c"
+#line 2609 "yacc_sql.tab.c"
     break;
 
-  case 114: /* condition: expr ID ID ID  */
-#line 939 "yacc_sql.y"
+  case 114: /* condition: expr ID LBRACE expr RBRACE  */
+#line 1187 "yacc_sql.y"
+                {
+			/* in (子查询) */
+			Condition condition;
+			memset(&condition, 0, sizeof(condition));
+			if (0 == strcasecmp((yyvsp[-3].string), "in")) {
+				condition.comp = IN_OP;
+			} else {
+				CONTEXT->ssql->flag = SCF_ERROR;
+				yyerror(scanner, "expect in");
+			}
+			condition.left_expr = (yyvsp[-4].expr);
+			condition.right_expr = (yyvsp[-1].expr);
+			CONTEXT->conditions[CONTEXT->condition_length++] = condition;
+			free((yyvsp[-3].string));
+		}
+#line 2629 "yacc_sql.tab.c"
+    break;
+
+  case 115: /* condition: expr ID ID LBRACE expr RBRACE  */
+#line 1203 "yacc_sql.y"
+                {
+			/* not in (子查询) */
+			Condition condition;
+			memset(&condition, 0, sizeof(condition));
+			if (0 == strcasecmp((yyvsp[-4].string), "not") && 0 == strcasecmp((yyvsp[-3].string), "in")) {
+				condition.comp = NOT_IN_OP;
+			} else {
+				CONTEXT->ssql->flag = SCF_ERROR;
+				yyerror(scanner, "expect not in");
+			}
+			condition.left_expr = (yyvsp[-5].expr);
+			condition.right_expr = (yyvsp[-1].expr);
+			CONTEXT->conditions[CONTEXT->condition_length++] = condition;
+			free((yyvsp[-4].string));
+			free((yyvsp[-3].string));
+		}
+#line 2650 "yacc_sql.tab.c"
+    break;
+
+  case 116: /* condition: expr ID ID ID  */
+#line 1220 "yacc_sql.y"
                 {
 			Condition condition;
 			memset(&condition, 0, sizeof(condition));
@@ -2373,56 +2667,56 @@ yyreduce:
 			free((yyvsp[-1].string));
 			free((yyvsp[0].string));
 		}
-#line 2377 "yacc_sql.tab.c"
+#line 2671 "yacc_sql.tab.c"
     break;
 
-  case 115: /* comOp: EQ  */
-#line 958 "yacc_sql.y"
+  case 117: /* comOp: EQ  */
+#line 1239 "yacc_sql.y"
              { CONTEXT->comp = EQUAL_TO; }
-#line 2383 "yacc_sql.tab.c"
+#line 2677 "yacc_sql.tab.c"
     break;
 
-  case 116: /* comOp: LT  */
-#line 959 "yacc_sql.y"
+  case 118: /* comOp: LT  */
+#line 1240 "yacc_sql.y"
          { CONTEXT->comp = LESS_THAN; }
-#line 2389 "yacc_sql.tab.c"
+#line 2683 "yacc_sql.tab.c"
     break;
 
-  case 117: /* comOp: GT  */
-#line 960 "yacc_sql.y"
+  case 119: /* comOp: GT  */
+#line 1241 "yacc_sql.y"
          { CONTEXT->comp = GREAT_THAN; }
-#line 2395 "yacc_sql.tab.c"
+#line 2689 "yacc_sql.tab.c"
     break;
 
-  case 118: /* comOp: LE  */
-#line 961 "yacc_sql.y"
+  case 120: /* comOp: LE  */
+#line 1242 "yacc_sql.y"
          { CONTEXT->comp = LESS_EQUAL; }
-#line 2401 "yacc_sql.tab.c"
+#line 2695 "yacc_sql.tab.c"
     break;
 
-  case 119: /* comOp: GE  */
-#line 962 "yacc_sql.y"
+  case 121: /* comOp: GE  */
+#line 1243 "yacc_sql.y"
          { CONTEXT->comp = GREAT_EQUAL; }
-#line 2407 "yacc_sql.tab.c"
+#line 2701 "yacc_sql.tab.c"
     break;
 
-  case 120: /* comOp: NE  */
-#line 963 "yacc_sql.y"
+  case 122: /* comOp: NE  */
+#line 1244 "yacc_sql.y"
          { CONTEXT->comp = NOT_EQUAL; }
-#line 2413 "yacc_sql.tab.c"
+#line 2707 "yacc_sql.tab.c"
     break;
 
-  case 121: /* load_data: LOAD DATA INFILE SSS INTO TABLE ID SEMICOLON  */
-#line 968 "yacc_sql.y"
+  case 123: /* load_data: LOAD DATA INFILE SSS INTO TABLE ID SEMICOLON  */
+#line 1249 "yacc_sql.y"
                 {
 		  CONTEXT->ssql->flag = SCF_LOAD_DATA;
 			load_data_init(&CONTEXT->ssql->sstr.load_data, (yyvsp[-1].string), (yyvsp[-4].string));
 		}
-#line 2422 "yacc_sql.tab.c"
+#line 2716 "yacc_sql.tab.c"
     break;
 
 
-#line 2426 "yacc_sql.tab.c"
+#line 2720 "yacc_sql.tab.c"
 
       default: break;
     }
@@ -2615,7 +2909,7 @@ yyreturnlab:
   return yyresult;
 }
 
-#line 973 "yacc_sql.y"
+#line 1254 "yacc_sql.y"
 
 //_____________________________________________________________________
 extern void scan_string(const char *str, yyscan_t scanner);
@@ -2624,13 +2918,29 @@ int sql_parse(const char *s, Query *sqls){
 	ParserContext context;
 	memset(&context, 0, sizeof(context));
 
+	char *rewritten = rewrite_order_by(s);
+
+	// 先把子查询摘出来单独解析，替换成 _sqN_ 占位符
+	SubQueryPool pool;
+	memset(&pool, 0, sizeof(pool));
+	CUR_SUB_POOL = &pool;
+	char *expanded = rewritten == NULL ? NULL : extract_sub_queries(rewritten);
+
 	yyscan_t scanner;
 	yylex_init_extra(&context, &scanner);
 	context.ssql = sqls;
-	char *rewritten = rewrite_order_by(s);
-	scan_string(rewritten != NULL ? rewritten : s, scanner);
+	const char *final_sql = expanded != NULL ? expanded : (rewritten != NULL ? rewritten : s);
+	scan_string(final_sql, scanner);
 	int result = yyparse(scanner);
 	yylex_destroy(scanner);
+
+	if (pool.error) {
+		sqls->flag = SCF_ERROR;
+		result = 1;
+		// 出错的子查询也可能已经把 flag 改掉了，这里统一置错
+	}
+	free(expanded);
 	free(rewritten);
+	CUR_SUB_POOL = NULL;
 	return result;
 }

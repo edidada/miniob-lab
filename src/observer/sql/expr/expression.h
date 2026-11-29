@@ -28,6 +28,7 @@ enum class ExprType {
   VALUE,
   ARITHMETIC,
   UNARY,
+  SUBQUERY,
 };
 
 class Expression
@@ -38,6 +39,15 @@ public:
   
   virtual RC get_value(const Tuple &tuple, TupleCell &cell) const = 0;
   virtual ExprType type() const = 0;
+
+  // IN / NOT IN 的集合判定，只有子查询表达式实现它
+  virtual RC contains(const Tuple &tuple, const TupleCell &probe, bool &found) const
+  {
+    (void)tuple;
+    (void)probe;
+    (void)found;
+    return RC::INVALID_ARGUMENT;
+  }
 };
 
 class FieldExpr : public Expression

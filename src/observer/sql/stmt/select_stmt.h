@@ -15,6 +15,7 @@ See the Mulan PSL v2 for more details. */
 #pragma once
 
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "rc.h"
@@ -36,7 +37,9 @@ public:
 
   StmtType type() const override { return StmtType::SELECT; }
 public:
-  static RC create(Db *db, const Selects &select_sql, Stmt *&stmt);
+  // outer_tables 非空时，子查询里可以引用外层查询的字段（相关子查询）
+  static RC create(Db *db, const Selects &select_sql, Stmt *&stmt,
+      const std::unordered_map<std::string, Table *> *outer_tables = nullptr);
 
 public:
   struct OrderByField

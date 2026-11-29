@@ -83,6 +83,21 @@ bool PredicateOperator::do_predicate(RowTuple &tuple)
       }
       continue;
     }
+    // in / not in 子查询：左边求值后拿到子查询的结果集合里比对
+    if (comp == IN_OP || comp == NOT_IN_OP) {
+      if (left_expr->get_value(tuple, left_cell) != RC::SUCCESS) {
+        return false;
+      }
+      bool found = false;
+      if (right_expr->contains(tuple, left_cell, found) != RC::SUCCESS) {
+        return false;
+      }
+      if (found != (comp == IN_OP)) {
+        return false;
+      }
+      continue;
+    }
+
     // 表达式求值失败（例如除零）时，这个条件视为不成立
     if (left_expr->get_value(tuple, left_cell) != RC::SUCCESS ||
         right_expr->get_value(tuple, right_cell) != RC::SUCCESS) {

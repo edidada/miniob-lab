@@ -28,6 +28,7 @@ See the Mulan PSL v2 for more details. */
 #include "event/sql_event.h"
 #include "event/session_event.h"
 #include "sql/expr/tuple.h"
+#include "sql/expr/sub_query.h"
 #include "sql/operator/table_scan_operator.h"
 #include "sql/operator/index_scan_operator.h"
 #include "sql/operator/predicate_operator.h"
@@ -406,6 +407,8 @@ RC ExecuteStage::do_select(SQLStageEvent *sql_event)
   SessionEvent *session_event = sql_event->session_event();
   RC rc = RC::SUCCESS;
 
+  sub_query_reset_error();
+
   const std::vector<Table *> &tables = select_stmt->tables();
   if (tables.empty()) {
     LOG_WARN("select without any table");
@@ -552,6 +555,14 @@ RC ExecuteStage::do_select(SQLStageEvent *sql_event)
   } else {
     rc = project_oper.close();
   }
+  const RC sub_rc = sub_query_error();
+  sub_query_reset_error();
+  if (sub_rc != RC::SUCCESS) {
+    LOG_WARN("failed to evaluate sub query. rc=%s", strrc(sub_rc));
+    session_event->set_response("FAILURE\n");
+    return sub_rc;
+  }
+
   session_event->set_response(ss.str());
   return rc;
 }

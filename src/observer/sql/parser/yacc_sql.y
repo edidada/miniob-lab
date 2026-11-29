@@ -204,6 +204,251 @@ static ExpressionNode *expr_node_paren(ExpressionNode *operand)
 	return node;
 }
 
+// ---- 子查询支持 ----
+// 词法器/语法器里没有把 select 当成表达式的能力，所以这里在真正进词法分析之前
+// 先把 SQL 文本里的 "(select ...)" 摘出来单独解析，替换成 _sqN_ 这样的占位符，
+// 占位符在 expr 规则里会被还原成 EXPR_SUBQUERY_NODE。
+extern void scan_string(const char *str, yyscan_t scanner);
+
+#define MAX_SUB_QUERY 20
+
+typedef struct {
+	char *text;        // 子查询原文（不含外层括号）
+	Selects *selects;  // 解析出来的语法树
+} SubQueryEntry;
+
+typedef struct {
+	int count;
+	int error;
+	SubQueryEntry entries[MAX_SUB_QUERY];
+} SubQueryPool;
+
+static SubQueryPool *CUR_SUB_POOL = NULL;
+
+static ExpressionNode *expr_node_subquery(void *selects)
+{
+	ExpressionNode *node = expr_node_new(EXPR_SUBQUERY_NODE);
+	if (node == NULL) {
+		return NULL;
+	}
+	node->subquery = selects;
+	return node;
+}
+
+static int is_keyword_at(const char *s, size_t i, const char *word)
+{
+	size_t len = strlen(word);
+	if (strncasecmp(s + i, word, len) != 0) {
+		return 0;
+	}
+	char c = s[i + len];
+	return (c == ' ' || c == '\t' || c == '\n' || c == '\r');
+}
+
+static int sub_query_start(const char *s, size_t i)
+{
+	// s[i] 必须是 '('，其后跳过空白应当是 select
+	if (s[i] != '(') {
+		return 0;
+	}
+	size_t k = i + 1;
+	while (s[k] == ' ' || s[k] == '\t' || s[k] == '\n' || s[k] == '\r') {
+		k++;
+	}
+	return is_keyword_at(s, k, "select");
+}
+
+static int match_paren(const char *s, size_t open, size_t *close)
+{
+	int depth = 0;
+	int in_quote = 0;
+	for (size_t i = open; s[i] != '\0'; i++) {
+		char c = s[i];
+		if (c == '\'') {
+			in_quote = !in_quote;
+			continue;
+		}
+		if (in_quote) {
+			continue;
+		}
+		if (c == '(') {
+			depth++;
+		} else if (c == ')') {
+			depth--;
+			if (depth == 0) {
+				*close = i;
+				return 1;
+			}
+		}
+	}
+	return 0;
+}
+
+// 找最内层的 "(select ...)"，这样它的原文里不会再有占位符之外的东西
+static int find_innermost_sub_query(const char *s, size_t *open, size_t *close)
+{
+	for (size_t i = 0; s[i] != '\0'; i++) {
+		if (s[i] == '\'') {
+			i++;
+			while (s[i] != '\0' && s[i] != '\'') {
+				i++;
+			}
+			continue;
+		}
+		if (!sub_query_start(s, i)) {
+			continue;
+		}
+		size_t right = 0;
+		if (!match_paren(s, i, &right)) {
+			continue;
+		}
+		size_t nest = 0;
+		int has_nest = 0;
+		for (size_t k = i + 1; k < right; k++) {
+			if (s[k] == '\'') {
+				k++;
+				while (s[k] != '\0' && s[k] != '\'') {
+					k++;
+				}
+				continue;
+			}
+			if (sub_query_start(s, k)) {
+				nest = k;
+				has_nest = 1;
+				break;
+			}
+		}
+		if (!has_nest) {
+			*open = i;
+			*close = right;
+			return 1;
+		}
+		i = nest - 1;
+	}
+	return 0;
+}
+
+static char *replace_sub_query(const char *s, size_t open, size_t close, const char *placeholder)
+{
+	size_t len = strlen(s);
+	size_t rl = strlen(placeholder);
+	char *out = (char *)malloc(len - (close - open + 1) + rl + 3);
+	if (out == NULL) {
+		return NULL;
+	}
+	size_t j = 0;
+	for (size_t i = 0; i < open; i++) {
+		out[j++] = s[i];
+	}
+	out[j++] = '(';
+	for (size_t i = 0; i < rl; i++) {
+		out[j++] = placeholder[i];
+	}
+	out[j++] = ')';
+	for (size_t i = close + 1; i < len; i++) {
+		out[j++] = s[i];
+	}
+	out[j] = '\0';
+	return out;
+}
+
+static Selects *sub_query_by_name(const char *name)
+{
+	if (CUR_SUB_POOL == NULL || name == NULL) {
+		return NULL;
+	}
+	if (strncasecmp(name, "_sq", 3) != 0) {
+		return NULL;
+	}
+	int index = atoi(name + 3);
+	if (index < 0 || index >= CUR_SUB_POOL->count) {
+		return NULL;
+	}
+	return CUR_SUB_POOL->entries[index].selects;
+}
+
+static int parse_sub_query_text(const char *text, Query *query)
+{
+	ParserContext context;
+	memset(&context, 0, sizeof(context));
+	context.ssql = query;
+
+	yyscan_t scanner;
+	yylex_init_extra(&context, &scanner);
+	if (scanner == NULL) {
+		return -1;
+	}
+	scan_string(text, scanner);
+	int result = yyparse(scanner);
+	yylex_destroy(scanner);
+	return result;
+}
+
+static char *extract_sub_queries(const char *sql)
+{
+	char *work = strdup(sql);
+	if (work == NULL) {
+		return NULL;
+	}
+
+	while (1) {
+		size_t open = 0, close = 0;
+		if (!find_innermost_sub_query(work, &open, &close)) {
+			return work;
+		}
+		size_t text_len = close - open - 1;
+		char *text = (char *)malloc(text_len + 2);
+		if (text == NULL) {
+			free(work);
+			return NULL;
+		}
+		memcpy(text, work + open + 1, text_len);
+		text[text_len] = ';';
+		text[text_len + 1] = '\0';
+
+		if (CUR_SUB_POOL->count >= MAX_SUB_QUERY) {
+			printf("too many sub queries\n");
+			free(text);
+			return work;
+		}
+
+		int index = CUR_SUB_POOL->count;
+		Query *sub_query = (Query *)malloc(sizeof(Query));
+		if (sub_query == NULL) {
+			free(text);
+			return work;
+		}
+		query_init(sub_query);
+		parse_sub_query_text(text, sub_query);
+		if (sub_query->flag != SCF_SELECT) {
+			CUR_SUB_POOL->error = 1;
+			free(text);
+			query_destroy(sub_query);
+			return work;
+		}
+
+		Selects *selects = (Selects *)malloc(sizeof(Selects));
+		if (selects == NULL) {
+			free(text);
+			query_destroy(sub_query);
+			return work;
+		}
+		*selects = sub_query->sstr.selection;
+		CUR_SUB_POOL->entries[index].text = text;
+		CUR_SUB_POOL->entries[index].selects = selects;
+		CUR_SUB_POOL->count = index + 1;
+
+		char placeholder[32];
+		snprintf(placeholder, sizeof(placeholder), "_sq%d_", index);
+		char *next = replace_sub_query(work, open, close, placeholder);
+		free(work);
+		if (next == NULL) {
+			return NULL;
+		}
+		work = next;
+	}
+}
+
 void yyerror(yyscan_t scanner, const char *str)
 {
   ParserContext *context = (ParserContext *)(yyget_extra(scanner));
@@ -613,7 +858,10 @@ expr:
         if ($$ == NULL) { CONTEXT->ssql->flag = SCF_ERROR; }
       }
     | ID {
-        if (0 == strcasecmp($1, "null")) {
+        Selects *sub_selects = sub_query_by_name($1);
+        if (sub_selects != NULL) {
+          $$ = expr_node_subquery(sub_selects);
+        } else if (0 == strcasecmp($1, "null")) {
           Value null_value;
           value_init_null(&null_value);
           $$ = expr_node_from_value(&null_value);
@@ -935,6 +1183,39 @@ condition:
 			free($2);
 			free($3);
 		}
+    | expr ID LBRACE expr RBRACE
+		{
+			/* in (子查询) */
+			Condition condition;
+			memset(&condition, 0, sizeof(condition));
+			if (0 == strcasecmp($2, "in")) {
+				condition.comp = IN_OP;
+			} else {
+				CONTEXT->ssql->flag = SCF_ERROR;
+				yyerror(scanner, "expect in");
+			}
+			condition.left_expr = $1;
+			condition.right_expr = $4;
+			CONTEXT->conditions[CONTEXT->condition_length++] = condition;
+			free($2);
+		}
+    | expr ID ID LBRACE expr RBRACE
+		{
+			/* not in (子查询) */
+			Condition condition;
+			memset(&condition, 0, sizeof(condition));
+			if (0 == strcasecmp($2, "not") && 0 == strcasecmp($3, "in")) {
+				condition.comp = NOT_IN_OP;
+			} else {
+				CONTEXT->ssql->flag = SCF_ERROR;
+				yyerror(scanner, "expect not in");
+			}
+			condition.left_expr = $1;
+			condition.right_expr = $5;
+			CONTEXT->conditions[CONTEXT->condition_length++] = condition;
+			free($2);
+			free($3);
+		}
     | expr ID ID ID
 		{
 			Condition condition;
@@ -978,13 +1259,29 @@ int sql_parse(const char *s, Query *sqls){
 	ParserContext context;
 	memset(&context, 0, sizeof(context));
 
+	char *rewritten = rewrite_order_by(s);
+
+	// 先把子查询摘出来单独解析，替换成 _sqN_ 占位符
+	SubQueryPool pool;
+	memset(&pool, 0, sizeof(pool));
+	CUR_SUB_POOL = &pool;
+	char *expanded = rewritten == NULL ? NULL : extract_sub_queries(rewritten);
+
 	yyscan_t scanner;
 	yylex_init_extra(&context, &scanner);
 	context.ssql = sqls;
-	char *rewritten = rewrite_order_by(s);
-	scan_string(rewritten != NULL ? rewritten : s, scanner);
+	const char *final_sql = expanded != NULL ? expanded : (rewritten != NULL ? rewritten : s);
+	scan_string(final_sql, scanner);
 	int result = yyparse(scanner);
 	yylex_destroy(scanner);
+
+	if (pool.error) {
+		sqls->flag = SCF_ERROR;
+		result = 1;
+		// 出错的子查询也可能已经把 flag 改掉了，这里统一置错
+	}
+	free(expanded);
 	free(rewritten);
+	CUR_SUB_POOL = NULL;
 	return result;
 }
