@@ -14,6 +14,7 @@ See the Mulan PSL v2 for more details. */
 
 #include "sql/expr/expression_parser.h"
 #include "sql/expr/expression.h"
+#include "sql/expr/sub_query.h"
 #include "common/log/log.h"
 #include "common/lang/string.h"
 #include "storage/common/db.h"
@@ -102,6 +103,24 @@ RC build_expression(Db *db, Table *default_table, std::unordered_map<std::string
   case EXPR_PAREN_NODE: {
     return build_expression(db, default_table, tables, node->left, expr);
   }
+  case EXPR_SUBQUERY_NODE: {
+    const Selects *sub_selects = static_cast<const Selects *>(node->subquery);
+    if (sub_selects == nullptr) {
+      return RC::INVALID_ARGUMENT;
+    }
+    // 子查询目前只支持单列投影，且不支持 select *
+    if (sub_selects->attr_num != 1) {
+      LOG_WARN("sub query must project exactly one column. attr_num=%d", static_cast<int>(sub_selects->attr_num));
+      return RC::INVALID_ARGUMENT;
+    }
+    if (sub_selects->attributes[0].attribute_name != nullptr &&
+        0 == strcmp(sub_selects->attributes[0].attribute_name, "*")) {
+      LOG_WARN("sub query does not support select *");
+      return RC::INVALID_ARGUMENT;
+    }
+    expr = new SubQueryExpr(db, sub_selects, tables);
+    return RC::SUCCESS;
+  }
   case EXPR_UNARY_NODE: {
     Expression *operand = nullptr;
     RC rc = build_expression(db, default_table, tables, node->left, operand);
@@ -162,6 +181,9 @@ static void append_node_text(std::string &out, const ExpressionNode *node)
       out.push_back('.');
     }
     append_upper(out, node->attribute_name);
+  } break;
+  case EXPR_SUBQUERY_NODE: {
+    out.append("SUBQUERY");
   } break;
   case EXPR_PAREN_NODE: {
     out.push_back('(');
