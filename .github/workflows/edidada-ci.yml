@@ -132,8 +132,10 @@ jobs:
             if grep -q 'Case failed' "case_$c.log"; then
               echo "case $c FAILED"
               failed="$failed $c"
+              echo '--- case log ---'
+              cat "case_$c.log"
               echo '--- actual vs expected ---'
-              diff -u "test/case/result/$c.result" "result/tmp/$c.result" | head -n 40 || true
+              diff -u "test/case/result/$c.result" "result/tmp/$c.result.tmp" | head -n 40 || true
               echo '--- observer tail ---'
               tail -n 30 "observer_data_$c.log" 2>/dev/null || true
             fi
